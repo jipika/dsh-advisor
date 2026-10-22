@@ -1,0 +1,22 @@
+{
+  "name": "dsh-advisor",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Hard-enforced second-model review gate (advisor): write/edit/bash are denied until the advisor tool has run in this turn. Host half, pure ESM, zero dependencies.",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  },
+  "scripts": {
+    "test": "node test/self-test.mjs && node test/self-test-settings.mjs"
+  }
+}
