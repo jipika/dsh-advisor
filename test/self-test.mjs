@@ -15,6 +15,10 @@ const MISSING_CONFIG = join(tmpdir(), "dsh-advisor-self-test-nonexistent-config.
 
 function makeCtx(llmStream, llmExtra, services) {
   const tools = [];
+  /** 与 tools 同下标：注册时传的第二参（`{ when }` 等）—— when 谓词要对它做断言。 */
+  const toolOptions = [];
+  /** 与 tools 同下标：这次注册是否还在注册表里（disposer 被调用过 → false）。 */
+  const live = [];
   const listeners = new Map();
   const routes = [];
   const ctx = {
@@ -22,9 +26,15 @@ function makeCtx(llmStream, llmExtra, services) {
     // 才抛 "cannot get property … without inject"）。插件读模式/预设清单走的就是这条路。
     get: (name) => (services === undefined ? undefined : services[name]),
     tools: {
-      register(definition) {
+      register(definition, options) {
+        const index = tools.length;
         tools.push(definition);
-        return () => {};
+        toolOptions.push(options);
+        live.push(true);
+        // 真实宿主：disposer 把这一项从注册表里摘掉（再调用一次是 no-op）。
+        return () => {
+          live[index] = false;
+        };
       },
     },
     llm: {
@@ -56,7 +66,7 @@ function makeCtx(llmStream, llmExtra, services) {
       return typeof disposer === "function" ? disposer : () => {};
     },
   };
-  return { ctx, tools, listeners, routes };
+  return { ctx, tools, toolOptions, live, listeners, routes };
 }
 
 function makeAgent({ provider = "fake-provider", model = "fake-model", cwd = "/tmp/fake-ws", events = [], preset } = {}) {
@@ -98,7 +108,7 @@ function errorStream(kind = "error", code = "FAKE_FAILURE", message = "upstream 
 
 /** 把插件装进一个 fake ctx，返回可以驱动门禁与工具的小把手。 */
 function mount({ llmStream, llmExtra, config, services, configPath } = {}) {
-  const {ctx, tools, listeners, routes } = makeCtx(llmStream, llmExtra, services);
+  const {ctx, tools, toolOptions, live, listeners, routes } = makeCtx(llmStream, llmExtra, services);
   apply(ctx, { configPath: configPath ?? MISSING_CONFIG, config: config ?? {} });
   const gate = async (toolName, agent) => {
     const handler = (listeners.get("tools/pre-execute") ?? [])[0];
@@ -110,7 +120,7 @@ function mount({ llmStream, llmExtra, config, services, configPath } = {}) {
     assert.ok(handler, "agent/pre-step listener 必须已注册");
     return handler({ agent, messages: [], turn, step, signal: undefined }, async () => ({ kind: "enter", messages: [] }));
   };
-  return { ctx, tools, listeners, routes, gate, preStep, tool: tools[0] };
+  return { ctx, tools, toolOptions, live, listeners, routes, gate, preStep, tool: tools[0] };
 }
 
 const results = [];
@@ -784,6 +794,80 @@ await test("37. 配置往返：POST skipWhenCardSummoned=false 后 GET 读到 fa
   }, res);
   assert.equal(payload.config.skipWhenCardSummoned, false, "非法值不得覆盖已有配置");
   assert.equal(payload.rejected.length, 1, "非法值必须出现在 rejected 里");
+});
+
+// ────────────────────────── 工具退役（注册 / 注销 + when 谓词） ──────────────────────────
+// 停用不等于「留个调用即回已停用」的桩：停用后注册表里就不该有它。
+// 两道保险：① enabled=false ⇒ 直接调 disposer 摘掉注册（宿主认不认 when 都成立）；
+//          ② 新宿主上 when 谓词再按 agent 收窄（召唤会话 / 模式白名单）。
+
+await test("38. 停用（enabled=false）：工具根本不注册 —— 不是留个「已停用」的桩", async () => {
+  // 真机踩过：宿主 dsh-tools 的 register(definition) 只有一个参数（没有 when / 按步激活），
+  // 光靠 when 谓词退役，工具会一直出现在工具表里，模型白调一次才回「已停用」。
+  const mounted = mount({ config: { enabled: false } });
+  assert.equal(mounted.tools.length, 0, "停用后不该注册 advisor 工具");
+});
+
+await test("38b. 面板保存 enabled=false 后当场注销注册（不等下一步、不等重启）", async () => {
+  const mounted = mount({ configPath: join(SUMMON_ROOT, "config-retire.json"), config: { enabled: true } });
+  assert.equal(mounted.tools.length, 1, "开启状态应已注册");
+  const route = mounted.routes.find((r) => r.path === "/dsh-advisor");
+  let payload = null;
+  const res = { writeHead: () => {}, end: (body) => { payload = JSON.parse(body); } };
+  const post = async (body) => route.handler({
+    url: "/dsh-advisor/config",
+    method: "POST",
+    on: (event, cb) => {
+      if (event === "data") cb(JSON.stringify(body));
+      if (event === "end") cb();
+    },
+  }, res);
+
+  await post({ enabled: false });
+  // ⚠ 别看 payload.config.enabled：这是 inline config 装配（测试脚手架 `config: {...}`），
+  // readConfig 会被 inline 值盖住，回的是旧值。判定「有没有生效」看注册表。
+  assert.equal(payload.ok, true, "POST 应写盘成功");
+  assert.equal(mounted.live[0], false, "关掉门禁后必须立刻摘掉 advisor 注册");
+
+  await post({ enabled: true });
+  assert.equal(mounted.live[0], false, "被摘掉的旧注册不能复活");
+  assert.equal(mounted.live[1], true, "重新开启应重新注册一项");
+});
+
+await test("39. 开启且非召唤：工具照常参与这一步（when=true）", async () => {
+  const mounted = mount({ config: { enabled: true } });
+  assert.equal(await mounted.toolOptions[0].when({ agent: makeAgent() }), true);
+});
+
+await test("40. 召唤会话（skipWhenCardSummoned）：工具同样退役，而不是等着被调用再回「角色扮演跳过」", async () => {
+  summonState("tool-retire", { "session-rp-tool": RP_RECORD });
+  const mounted = mount({ config: { skipWhenCardSummoned: true } });
+  const agent = makeAgentWithId("session-rp-tool");
+  assert.equal(await mounted.toolOptions[0].when({ agent }), false);
+});
+
+await test("41. when 谓词必须 total：判定抛错也只能回落 true（抛错会挂掉整个 step 准备）", async () => {
+  const mounted = mount({ config: { enabled: true } });
+  const when = mounted.toolOptions[0].when;
+  // 传一个读 header 就炸的 agent：summonSessionIdOf 内部抛错 → 兜底 true
+  const hostile = {
+    get session() {
+      throw new Error("boom");
+    },
+  };
+  assert.equal(await when({ agent: hostile }), true, "谓词不得把异常漏给宿主");
+});
+
+await test("42. 模式不在 enforcePresets 白名单（如写作模式）：工具同样退役", async () => {
+  const standard = mount({ config: { enforcePresets: ["standard"] }, services: projServices("standard") });
+  assert.equal(await standard.toolOptions[0].when({ agent: makeAgent() }), true, "名单内的模式要留着工具");
+  const writing = mount({ config: { enforcePresets: ["standard"] }, services: projServices("writing") });
+  assert.equal(await writing.toolOptions[0].when({ agent: makeAgent() }), false, "不生效的模式不该看到复核工具");
+});
+
+await test("43. 模式读不出来（unknown）：保留工具（与门禁 unknown 不拦同一口径，别误撤）", async () => {
+  const mounted = mount({ config: { enforcePresets: ["standard"] }, services: projServices(undefined) });
+  assert.equal(await mounted.toolOptions[0].when({ agent: makeAgent() }), true);
 });
 
 // ────────────────────────────── 汇总 ──────────────────────────────

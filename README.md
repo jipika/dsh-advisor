@@ -17,7 +17,7 @@
 |---|---|
 | `write` / `edit` / `bash` 且本 turn 未复核 | `mode: "deny"` → `{kind:'deny', reason}`；`mode: "ask"` → `{kind:'ask', reason, displayReason}` |
 | 工具不在 `enforceTools` 名单（如 `read`） | 放行（本来就不拦，与 fail-open 无关） |
-| 会话正被 `dsh-card-summon` 召唤（角色扮演中）且 `skipWhenCardSummoned: true` | 放行并计 `cardSummonSkips`；`advisor` 工具同样只回一句「本会话在角色扮演，跳过复核」，**不打模型、不花调用** |
+| 会话正被 `dsh-card-summon` 召唤（角色扮演中）且 `skipWhenCardSummoned: true` | 放行并计 `cardSummonSkips`；`advisor` 工具在该会话**直接退役**（`when` 谓词 false，不进工具表、不占声明、不花调用） |
 | 召唤状态读不到（文件缺失 / 坏 JSON / 无该会话记录 / 取不到会话 id） | **照旧复核**（半开边界：读不到 ≠ 免审） |
 | 低风险直通：目标命中 `exemptPaths`（默认 `/tmp/**`、`/private/tmp/**`） | 放行并计 `lowRiskSkips`。**新建** `write` 免审；覆盖已有文件的整篇 `write` 另受 `forceReviewOverwrite` 约束 |
 | 低风险直通：`edit` 的 `old_string + new_string` 合计 ≤ `exemptEditMaxChars`（默认 400） | 放行并计 `lowRiskSkips`；`0` = 关掉这条 |
@@ -115,7 +115,7 @@
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `enabled` | `true` | `false` = 完全停用（工具仍可调，但只回一句"已停用"） |
+| `enabled` | `true` | `false` = 完全停用；**advisor 工具从注册表里直接摘掉**（面板保存后当场摘，下一步 prompt 里就没有它），不是"调用时回一句已停用"。两条通道：宿主认 `tools.register` 的第二参 `{when}` 就按步剔除；不认（见「已知限制 10」）就靠插件自己调 disposer —— 结果一样，工具不出现 |
 | `enforceTools` | `["write","edit","bash"]` | 被门禁拦的工具名 |
 | `mode` | `"deny"` | `deny`（默认） / `ask`（转人工确认） / `off`（全放行） |
 | `maxPerTurn` | `5` | 每个 turn 的复核次数（只用于提示与剩余次数显示，不据此拦截） |
@@ -149,7 +149,7 @@ client 半边把旋钮搬进宿主设置页：**复核模型（provider + model 
   - ⚠ 这四个键同样在 **host 半边**：旧代码的 `sanitizePatch` 对未知键静默忽略，面板用「`defaults` 里是否有 `exemptEditMaxChars`」识别旧代码并标红提示必须完全重启 DSH（刷新页面不够）。
 
 - **生效模式（2026-10-11 新增）**：`GET /dsh-advisor/presets` 拉宿主模式清单（`ctx.agentPresets.remoteExportList()`），渲染成可勾选的 chip。
-  - 语义只有一个：`enforcePresets = []` → **所有模式都门禁**；非空 → **只有列出的模式门禁**，其余模式（例如「写作模式」）连 advisor 工具都只回一句「本模式未启用」，**不去打模型、不花调用**。
+  - 语义只有一个：`enforcePresets = []` → **所有模式都门禁**；非空 → **只有列出的模式门禁**，其余模式（例如「写作模式」）里 advisor 工具**直接退役**（`when` 谓词 false，不进工具表），门禁也直通。
   - ⚠ 面板上「取消全部勾选」= 回到所有模式都门禁，**不是关掉**；要真关掉走「门禁模式 → 只观察」。点「只在指定模式」时默认**全选**（用户再取消不要的），因为默认只勾第一个等于「只拦那一个、其余全放行」，方向相反。
   - ⚠ 这条开关在 **host 半边**：旧代码收到 `enforcePresets` 会**静默丢弃**（实测 `rejected: []`、回显无此键、磁盘不写）。面板因此用「`/presets` 是否返回 `presets` 数组」识别旧代码并直接标红提示必须重启，不让用户以为已经生效。
 - **读当前模式的正解**：Session 投影 `agentPreset` 优先，`session.header.agentPreset` 只做兜底。源码 `packages/preset/agent-preset-registry/src/session.ts` 明写「重建读投影，绝不只读 header」——`dsh-preset-hotswap` 切换后的中间态只有投影前移，读 header 会拿创建时的旧值误判。服务一律 `ctx.get(...)` 软取（属性访问在未 inject 时会抛 `cannot get property …`）。
@@ -158,7 +158,7 @@ client 半边把旋钮搬进宿主设置页：**复核模型（provider + model 
   - **会话 id 口径**：按 card-summon 写入时的同一顺序取 `agent.sessionId ?? agent.session.header.id ?? agent.id`，两边 key 必须对得上（真实宿主里是 `session-<uuid>`）。
   - **三条不跳过**（缺一不可）：配置关、取不到会话 id、状态表读不到或表里没有本会话（含坏 JSON、已解除召唤）。只有「确实读到一条带 `fullPath` 的记录」才免审 —— **读不到不等于免审**，异常一律走原门禁。
   - **缓存**：只缓存文件内容（key = 解析后路径 + mtime），**不缓存判定结论** —— 解除召唤后下一笔写操作就恢复门禁。路径必须进缓存 key，否则切了 `DSH_CARD_SUMMON_STATE` 会复用上一份文件的记录（误免他人会话的那种 bug）。
-  - **可观测**：面板运行状态里有「召唤免复核（笔）」计数；`advisor` 工具在跳过时明确回「本会话正在角色扮演（召唤《卡名》），按配置跳过复核」，**不假装审过了**。
+  - **可观测**：面板运行状态里有「召唤免复核（笔）」计数；`advisor` 工具在召唤会话里**整条退役**（`when` 谓词 false），模型连"要不要复核"这个选项都看不到，不会白调一次再吃一句「角色扮演跳过」。
 - **限定了模式但读不到模式**（web / 子会话等）→ 按**不门禁**处理，但计入 `stats.presetUnknownSkips` 让面板可见。反向选择（未知就拦）会在没有 `sessionProjections` 的环境里把门禁悄悄加强甚至卡死；代价是这类会话里门禁失效，所以必须可见而不是静默。
 - **headless / web profile 里 `agentPresets` 不存在**（实测），`/presets` 因此回 `{presets: [], error}`，面板退化成一个手填模式 id 的输入框，而不是空白或 500。
 - **模式显示名（中文）**：官方内置 preset（standard / ptc / minimal / cordis）的声明**不带 name**，`/presets` 只回 id —— 中文名在官方 `ui-agent-preset` 的 **client 侧 i18n 字典**里（`locales.ts` zh L95-101 / en L50-59），宿主 API 拿不到。所以面板内置一份 fallback 映射，优先级 = **宿主给的 name**（如本机 profile 声明的「写作模式」「视频模式」）> 内置表 > 裸 id。语言取官方同步的 `<html lang>`（`client/locale/src/client/index.ts:150-152`；应用内切语言时它会变，比 `navigator.language` 准），读不到 lang 时按中文（面板文案本来就全是中文）。清单外的 id（本机投影出现过 `cron`）**保留 id 并标「（未识别）」，不编造名字**；chip 的 hover title 始终带 id，因为配置值与日志里用的是 id。
@@ -230,7 +230,7 @@ node test/self-test-settings.mjs  # 33/33 PASS —— 设置面板（host 路由
 npm test                          # 两个一起跑
 ```
 
-- `self-test.mjs`：fake ctx（`tools.register` 收集定义、`on` 收集 listener、`effect` 立即执行、`inject` 注入假 webServer、`llm.stream` / `llm.resolveModelInfo` 可注入）覆盖：注册与挂载、未复核被拦 / 非名单放行、复核后放行、turn 级复位、严格模式失败不置位、`off` / `ask`、`maxFailures` 逃生口、无路由如实报错、上下文里的工具活动、usage 与档位下发；**新增**：主失败→自动切备用并标明、主备都失败→返回放行文本而不是抛错、语义失败不换备用不放行、冷却窗=0 只放行一个动作、冷却窗内不再白等复核（且按时间复位不看 turn）、provider 侧 `aborted` 与真·会话取消的分别、备用与主同路由不去重、备用只填一半不生效、备用档位不被支持时去掉档位。
+- `self-test.mjs`：fake ctx（`tools.register` 收集定义、第二参 `{when}` 与 disposer 的存活状态、`on` 收集 listener、`effect` 立即执行、`inject` 注入假 webServer、`llm.stream` / `llm.resolveModelInfo` 可注入）覆盖：注册与挂载、未复核被拦 / 非名单放行、复核后放行、turn 级复位、严格模式失败不置位、`off` / `ask`、`maxFailures` 逃生口、无路由如实报错、上下文里的工具活动、usage 与档位下发；**新增**：主失败→自动切备用并标明、主备都失败→返回放行文本而不是抛错、语义失败不换备用不放行、冷却窗=0 只放行一个动作、冷却窗内不再白等复核（且按时间复位不看 turn）、provider 侧 `aborted` 与真·会话取消的分别、备用与主同路由不去重、备用只填一半不生效、备用档位不被支持时去掉档位；**工具退役**：`enabled=false` → 注册表里根本不出现（38）、面板保存后当场摘掉且重新开启会重新注册（38b）、召唤会话 / 模式不在 `enforcePresets` 白名单 → `when` 谓词 false、模式读不出来（unknown）仍保留、谓词抛错必回落 true（否则整个 step 准备会挂）。
 - `self-test-settings.mjs`：① host 路由（假 req/res）—— config 快照、模型清单（含缺参、拉取失败、**逐只 resolveModelInfo 补档位**、`effortError` 与「无档位」的分别）、POST 的未知键 / 非法值 / 坏 JSON / **档位与备用键的落盘回归** / **半个备用被拒且保留原值**、原子写不留 .tmp、`reviewerTimeoutMs` 真的接进复核、**门禁内部抛错兜底放行**；② client 半边（`vm` 沙箱 + 迷你 React hooks 运行时）—— 模块 `name`/`inject`、**slot id 必须等于包名 `dsh-advisor`**、渲染出 provider 下拉、**主备两个 provider 并发拉取不互相取消**、备用拉取失败给重试按钮且不影响主栏、备用三件套与 fail-open 开关都在面板上。
 
 > ⚠ 写这类自测的坑：`apply()` 会把 advisor 工具注册进宿主 registry，**同一个 profile 里不能 apply 两次**（`tool "advisor" is already registered`）。端到端探针要复用已经挂载的那份注册结果（`ctx.tools.get("advisor")` + `ctx.waterfall("tools/pre-execute", …)`），别自己再 import 一遍。
@@ -248,3 +248,4 @@ npm test                          # 两个一起跑
 7. 裁决只出现在工具返回值里（模型可见），**没有**写进会话日志的自定义事件；设置页里的「运行状态」是宿主内存计数（重启清零），不是审计日志。
 8. **超时用 `AbortSignal.timeout()`**：它的定时器是 unref 的 —— 只有当复核调用本身持有活跃句柄（真实 provider 连接必然持有）时超时才可靠触发；纯等待的测试桩要自己加 keep-alive，否则进程会以「unsettled top-level await」提前退出（自测里就是这么栽过一次）。
 9. `GET /dsh-advisor/models` 的 provider 清单来自 `ctx.llm.listProviders()`（同步，只给 `{id,name}`）；模型清单按需拉取，因此**面板上的模型下拉可能比 provider 下拉晚一拍**，这是有意为之（避免一次拉全部 provider 卡住面板）。
+10. **两代宿主的工具退役不一样（2026-10-29 实测）**：仓库 master（`packages/core/tools/src/index.ts` 的 `register(definition, options)` + `ToolActivationContext` + `tools.resolve()`）支持 `{ when }` 按步激活，`when=false` 时工具从声明与派发里一起消失。但**本机安装版（DeepSeek Harness.app 内嵌的 dsh-tools，0.2.1-rc.3）的 `register(definition)` 只有一个参数**，既没有 `when` 也没有 `tools.resolve()` —— 多传的 options 被静默丢掉。只靠 `when` 的话，「关掉门禁」表现为：工具照旧在工具表里、模型白调一次、才拿到一句「已停用」。所以 `enabled=false` 改成**插件自己调 disposer 摘注册**（面板保存后立即同步 + 每个 step 再同步一次），`when` 只在新宿主上继续负责 per-agent 的细化（召唤会话 / 模式白名单）。旧宿主上这两项仍只有 execute 兜底一句说明 —— 它们依赖当前会话的 agent 上下文，注册表是全局的，没法按 agent 摘。
