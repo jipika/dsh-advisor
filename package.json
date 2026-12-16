@@ -1,7 +1,6 @@
 {
-  "name": "dsh-advisor",
+  "name": "@jipika/dsh-advisor",
   "version": "0.1.1",
-  "private": true,
   "description": "Hard-enforced second-model review gate (advisor): write/edit/bash are denied until the advisor tool has run in this turn. Host half, pure ESM, zero dependencies.",
   "type": "module",
   "main": "./lib/index.js",
@@ -21,5 +20,18 @@
   },
   "scripts": {
     "test": "node test/self-test.mjs && node test/self-test-settings.mjs"
-  }
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jipika/dsh-advisor.git"
+  },
+  "homepage": "https://github.com/jipika/dsh-advisor#readme",
+  "files": [
+    "lib/index.js",
+    "lib/client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ]
 }
